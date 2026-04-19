@@ -22,8 +22,10 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/d3-sankey/0.12.3/d3-sankey.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/acorn/8.11.3/acorn.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/web-tree-sitter@0.25.10/tree-sitter.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/web-tree-sitter@0.20.8/tree-sitter.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jsrsasign/11.1.0/jsrsasign-all-min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
     <style>
 :root{--bg0:#0a0a0c;--bg1:#0f0f12;--bg2:#161619;--bg3:#1c1c21;--bg4:#252529;--hover:#2a2a30;--border:#2d2d35;--border2:#222228;--t0:#f0f0f2;--t1:#c8c8cd;--t2:#8b8b95;--t3:#5c5c66;--acc:#00ff9d;--acc2:#00cc7d;--accbg:rgba(0,255,157,0.08);--blue:#4d9fff;--purple:#a78bfa;--orange:#ff9f43;--red:#ff5f5f;--cyan:#22d3ee;--pink:#ec4899;--green:#22c55e}
@@ -436,6 +438,71 @@ body{font-family:'JetBrains Mono',monospace;background:var(--bg0);color:var(--t0
 <div id="root"></div>
 <script type="text/babel">
 const{useState,useEffect,useRef,useMemo,useCallback}=React;
+const SAST_WORKER_CODE = "importScripts('https://cdnjs.cloudflare.com/ajax/libs/acorn/8.11.3/acorn.min.js');" +
+  "const JS_RULES = [{" +
+  "id: 'js/eval-injection', check(node) {" +
+  "if (node.type !== 'CallExpression') return null;" +
+  "const callee = node.callee;" +
+  "const isDirect = callee.type === 'Identifier' && callee.name === 'eval';" +
+  "const isIndirect = callee.type === 'MemberExpression' && callee.property.name === 'eval';" +
+  "if (!isDirect && !isIndirect) return null;" +
+  "return { severity: 'critical', title: 'eval() detected', description: 'eval() executes arbitrary strings as code.', cwe: 'CWE-95', fix: 'Replace eval() with JSON.parse()', line: node.loc.start.line };" +
+  "}}, {" +
+  "id: 'js/xss-sink', check(node) {" +
+  "if (node.type !== 'AssignmentExpression') return null;" +
+  "const { left } = node;" +
+  "if (left.type !== 'MemberExpression') return null;" +
+  "const prop = left.property.name || left.property.value;" +
+  "if (!['innerHTML', 'outerHTML', 'insertAdjacentHTML'].includes(prop)) return null;" +
+  "return { severity: 'high', title: 'Assignment to ' + prop, description: 'Direct HTML injection', cwe: 'CWE-79', fix: 'Use textContent', line: node.loc.start.line };" +
+  "}}];" +
+  "const TAINT_SOURCES = new Set(['location.search', 'location.hash', 'location.href', 'document.URL', 'document.referrer', 'window.name']);" +
+  "const TAINT_SINKS = new Set(['eval', 'innerHTML', 'outerHTML', 'document.write', 'setTimeout', 'setInterval', 'insertAdjacentHTML']);" +
+  "function analyzeTaint(code, filename, ast) {" +
+  "const taintedVars = new Map(); const findings = []; const lines = code.split('\\n');" +
+  "function nodeToString(n) { if(!n) return ''; if(n.type==='Identifier') return n.name; if(n.type==='MemberExpression') return nodeToString(n.object)+'.'+nodeToString(n.property); return ''; }" +
+  "function isTainted(n) { if(!n) return false; const s = nodeToString(n); if(TAINT_SOURCES.has(s)) return true; if(n.type==='Identifier' && taintedVars.has(n.name)) return true; return false; }" +
+  "const walk = (n) => { if(!n || typeof n !== 'object') return; if(n.type==='VariableDeclarator' && n.init && isTainted(n.init) && n.id.type==='Identifier') taintedVars.set(n.id.name, true); if(n.type==='CallExpression') { const name = nodeToString(n.callee); if(TAINT_SINKS.has(name) && n.arguments.some(isTainted)) { findings.push({ id: filename+':'+n.loc.start.line+':taint', category: 'code', severity: 'critical', title: 'User input in ' + name, description: 'Source to sink taint', filename, line: n.loc.start.line, snippet: extractSnippetInWorker(lines, n.loc.start.line) }); } } for(let k in n) { if(['type','loc','start','end'].includes(k)) continue; let c=n[k]; if(Array.isArray(c)) c.forEach(x => walk(x)); else if(c&&c.type) walk(c); } }; walk(ast); return findings; }" +
+  "function analyzeJavaScript(code, filename) {" +
+  "let ast; try { ast = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module', locations: true }); } catch(e) { try { ast = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'script', locations: true }); } catch(e2) { return []; } }" +
+  "const findings = []; const lines = code.split('\\n'); const walk = (n) => { if(!n || typeof n !== 'object') return; JS_RULES.forEach(r => { const res = r.check(n); if(res) findings.push({ id: filename+':'+res.line+':'+r.id, category: 'code', ...res, filename, snippet: extractSnippetInWorker(lines, res.line) }); }); for(let k in n) { if(['type','loc','start','end'].includes(k)) continue; let c=n[k]; if(Array.isArray(c)) c.forEach(x => walk(x)); else if(c&&c.type) walk(c); } }; walk(ast); return [...findings, ...analyzeTaint(code, filename, ast)]; }" +
+  "function analyzePython(code, filename) {" +
+  "const findings = []; const lines = code.split('\\n'); const rules = [{ id: 'python/eval', pattern: /\\beval\\s*\\(/g, title: 'Python eval()' }, { id: 'python/os-system', pattern: /\\bos\\.system\\s*\\(/g, title: 'OS command injection' }];" +
+  "rules.forEach(r => { let m; while((m = r.pattern.exec(code)) !== null) { if(m.index > 0 && code[m.index-1] === '.') continue; const line = code.slice(0, m.index).split('\\n').length; findings.push({ id: filename+':'+line+':'+r.id, category: 'code', severity: 'critical', title: r.title, filename, line, snippet: extractSnippetInWorker(lines, line) }); } }); return findings; }" +
+  "function analyzeSecrets(code, filename) {" +
+  "const findings = []; const lines = code.split('\\n'); const sigs = [{ id: 'secret/aws', name: 'AWS Key', pattern: /\\b(AKIA[0-9A-Z]{16})\\b/g, entropy: 3.5 }];" +
+  "sigs.forEach(s => { let m; while((m = s.pattern.exec(code)) !== null) { const line = code.slice(0, m.index).split('\\n').length; findings.push({ id: filename+':'+line+':'+s.id, category: 'secret', severity: 'critical', title: 'Potential ' + s.name, filename, line, snippet: extractSnippetInWorker(lines, line) }); } }); return findings; }" +
+  "self.onmessage = function(e) { const { taskId, type, payload } = e.data; try { let res; if(type==='ANALYZE_JS') res = analyzeJavaScript(payload.code, payload.filename); else if(type==='ANALYZE_PYTHON') res = analyzePython(payload.code, payload.filename); else if(type==='ANALYZE_SECRETS') res = analyzeSecrets(payload.code, payload.filename); self.postMessage({ taskId, status: 'ok', result: res }); } catch(err) { self.postMessage({ taskId, status: 'error', error: err.message }); } };" +
+  "function extractSnippetInWorker(lines, targetLine, ctx = 2) { const start = Math.max(0, targetLine - 1 - ctx); const end = Math.min(lines.length, targetLine + ctx); return lines.slice(start, end).map((l, i) => (start + i + 1 === targetLine ? '>' : ' ') + ' ' + (start + i + 1) + ' | ' + l).join('\\n'); }";
+
+let _sastWorker = null;
+const _pendingTasks = new Map();
+let _taskCounter = 0;
+
+function getSASTWorker() {
+  if (_sastWorker) return _sastWorker;
+  const blob = new Blob([SAST_WORKER_CODE], { type: 'application/javascript' });
+  const url = URL.createObjectURL(blob);
+  _sastWorker = new Worker(url);
+  _sastWorker.onmessage = function(e) {
+    const { taskId, status, result, error } = e.data;
+    const task = _pendingTasks.get(taskId);
+    if (!task) return;
+    _pendingTasks.delete(taskId);
+    if (status === 'ok') task.resolve(result);
+    else task.reject(new Error(error));
+  };
+  return _sastWorker;
+}
+
+function runWorkerTask(type, payload) {
+  return new Promise((resolve, reject) => {
+    const taskId = ++_taskCounter;
+    _pendingTasks.set(taskId, { resolve, reject });
+    getSASTWorker().postMessage({ taskId, type, payload });
+  });
+}
+
 const COLORS=['#4d9fff','#a78bfa','#22d3ee','#00ff9d','#ff9f43','#ec4899','#ff5f5f','#84cc16'];
 const LAYER_COLORS={ui:'#4d9fff',components:'#22d3ee',services:'#a78bfa',utils:'#00ff9d',data:'#ff9f43',config:'#ec4899',test:'#f59e0b',modules:'#a78bfa',forms:'#22d3ee',classes:'#ff9f43'};
 const IGNORE=new Set(['node_modules','.git','vendor','dist','build','__pycache__','.next','coverage','.venv','venv','env','.env','.tox','.mypy_cache','.pytest_cache','.ruff_cache','__pypackages__','.eggs']);
@@ -553,12 +620,12 @@ const Parser={
             try{
                 await TreeSitter.init({
                     locateFile:function(scriptName){
-                        return 'https://cdn.jsdelivr.net/npm/web-tree-sitter@0.25.10/'+scriptName;
+                        return 'https://cdn.jsdelivr.net/npm/web-tree-sitter@0.20.8/'+scriptName;
                     }
                 });
                 var parser=new TreeSitter();
                 var Python=await TreeSitter.Language.load(
-                    'https://cdn.jsdelivr.net/npm/tree-sitter-wasms@0.1.13/out/tree-sitter-python.wasm'
+                    'https://cdn.jsdelivr.net/npm/tree-sitter-wasms@0.1.11/out/tree-sitter-python.wasm'
                 );
                 parser.setLanguage(Python);
                 this._tsParser=parser;
@@ -789,7 +856,7 @@ const Parser={
                 .replace(/\/\*[\s\S]*?\*\//g,'')   // Remove multi-line comments
                 .replace(/"""[\s\S]*?"""/g,'S')    // Remove Python docstrings (triple double)
                 .replace(/'''[\s\S]*?'''/g,'S')    // Remove Python docstrings (triple single)
-                .replace(/['"`][^'"`]*['"`]/g,'S') // Normalize strings
+                .replace(/['"\x60][^'"\x60]*['"\x60]/g,'S') // Normalize strings
                 .replace(/\b\d+\.?\d*\b/g,'N')     // Normalize numbers
                 .replace(/\s+/g,' ')               // Normalize whitespace
                 .trim();
@@ -1060,6 +1127,9 @@ const Parser={
         return issues.sort(function(a,b){var sev={high:0,medium:1,low:2};return sev[a.severity]-sev[b.severity];});
     },
     // AST-based function extraction - accurate detection without false positives
+
+
+// ── Existing extract function ───────────────────────────────────────────────
     extract:function(content,filename){
         var fns=[];
         var lines=content.split('\n');
@@ -2014,7 +2084,10 @@ var GitHub={
     fetch:function(url){
         var self=this;
         var h={'Accept':'application/vnd.github.v3+json'};
-        if(this.token)h['Authorization']='Bearer '+this.token;
+        if(this.token){
+            var cleanToken=String(this.token).trim().replace(/[^\x00-\xFF]/g,'');
+            h['Authorization']='Bearer '+cleanToken;
+        }
         return fetch(url,{headers:h}).then(function(r){
             // Track rate limit from headers
             var rem=r.headers.get('x-ratelimit-remaining');
@@ -2030,7 +2103,10 @@ var GitHub={
     getRateLimit:function(){
         var self=this;
         var h={'Accept':'application/vnd.github.v3+json'};
-        if(this.token)h['Authorization']='Bearer '+this.token;
+        if(this.token){
+            var cleanToken=String(this.token).trim().replace(/[^\x00-\xFF]/g,'');
+            h['Authorization']='Bearer '+cleanToken;
+        }
         return fetch('https://api.github.com/rate_limit',{headers:h}).then(function(r){return r.json();}).then(function(d){
             if(d.resources&&d.resources.core){
                 self.rateLimit.remaining=d.resources.core.remaining;
@@ -2736,11 +2812,57 @@ function App(){
                 conns.forEach(function(c){if(connSet.has(c.target+'|'+c.source)){var key=[c.source,c.target].sort().join('|');if(!circular.includes(key))circular.push(key);}});
                 if(circular.length)issues.push({type:'critical',title:circular.length+' Circular Dependencies',desc:'Files that import each other',items:circular.map(function(p){var parts=p.split('|');return{name:parts.map(function(x){return x.split('/').pop();}).join(' ↔ '),files:parts};})});
 
-                // Phase 3: Pattern and security detection with yielding
+                // Phase 3: Pattern and advanced security detection
                 setProgress('Detecting patterns (3/5)...');
                 await new Promise(function(r){setTimeout(r,0);});
                 var patterns=Parser.detectPatterns(analyzed);
-                var securityIssues=Parser.detectSecurity(analyzed);
+                
+                // ── ADVANCED SECURITY ANALYSIS (WORKER + SCA) ─────────────────────────
+                console.log('[Security] Starting advanced security analysis on ' + analyzed.length + ' files');
+                setProgress('Advanced Security Analysis... 🛡️');
+                var securityIssues = [];
+                var fileMap = {};
+                analyzed.forEach(function(f){
+                    if (f.content) fileMap[f.path] = f.content;
+                });
+                console.log('[Security] fileMap created with ' + Object.keys(fileMap).length + ' files');
+
+                for (var fi = 0; fi < analyzed.length; fi++) {
+                    var f = analyzed[fi];
+                    if (!f.content) continue;
+                    var ext = f.name.split('.').pop().toLowerCase();
+                    var tasks = [];
+                    if (['js', 'ts', 'jsx', 'tsx', 'mjs'].indexOf(ext) >= 0) {
+                        tasks.push(runWorkerTask('ANALYZE_JS', { code: f.content, filename: f.path }));
+                    } else if (ext === 'py') {
+                        tasks.push(runWorkerTask('ANALYZE_PYTHON', { code: f.content, filename: f.path }));
+                    }
+                    if (['js','ts','py','java','go','rb','php','yaml','yml','env','sh'].indexOf(ext) >= 0) {
+                        tasks.push(runWorkerTask('ANALYZE_SECRETS', { code: f.content, filename: f.path }));
+                    }
+                    
+                    if (tasks.length > 0) {
+                        try {
+                            var results = await Promise.all(tasks);
+                            results.forEach(function(res) { 
+                                if (res && res.length) {
+                                    console.log('[Security] Found ' + res.length + ' issues in ' + f.name);
+                                    securityIssues.push.apply(securityIssues, res); 
+                                }
+                            });
+                        } catch (e) { console.warn('[Security] Worker error for ' + f.name, e); }
+                    }
+                }
+                
+                // Dependency Scanning (OSV.dev)
+                console.log('[Security] Starting dependency scan...');
+                try {
+                    var depResults = await scanDependencies(fileMap);
+                    console.log('[Security] Dependency scan finished. Found ' + (depResults.findings ? depResults.findings.length : 0) + ' vulns');
+                    if (depResults.findings) securityIssues.push.apply(securityIssues, depResults.findings);
+                } catch (e) { console.warn('[Security] SCA Error:', e); }
+                console.log('[Security] Total issues found: ' + securityIssues.length);
+                // ── END ADVANCED SECURITY ─────────────────────────────────────────────
 
                 // Phase 4: Duplicate detection and complexity
                 setProgress('Analyzing code quality (4/5)...');
@@ -3014,11 +3136,57 @@ function App(){
             conns.forEach(function(c){if(connSet.has(c.target+'|'+c.source)){var key=[c.source,c.target].sort().join('|');if(!circular.includes(key))circular.push(key);}});
             if(circular.length)issues.push({type:'critical',title:circular.length+' Circular Dependencies',desc:'Files that import each other',items:circular.map(function(p){var parts=p.split('|');return{name:parts.map(function(x){return x.split('/').pop();}).join(' ↔ '),files:parts};})});
 
-            // Phase 3: Pattern and security detection with yielding
+            // Phase 3: Pattern and advanced security detection
             setProgress('Detecting patterns (3/5)...');
             await new Promise(function(r){setTimeout(r,0);});
             var patterns=Parser.detectPatterns(analyzed);
-            var securityIssues=Parser.detectSecurity(analyzed);
+            
+            // ── ADVANCED SECURITY ANALYSIS (WORKER + SCA) ─────────────────────────
+            console.log('[Security] Starting advanced security analysis on ' + analyzed.length + ' files');
+            setProgress('Advanced Security Analysis... 🛡️');
+            var securityIssues = [];
+            var fileMap = {};
+            analyzed.forEach(function(f){
+              if (f.content) fileMap[f.path] = f.content;
+            });
+            
+            for (var fi = 0; fi < analyzed.length; fi++) {
+              var f = analyzed[fi];
+              if (!f.content) continue;
+              var ext = f.name.split('.').pop().toLowerCase();
+              var tasks = [];
+              if (['js', 'ts', 'jsx', 'tsx', 'mjs'].indexOf(ext) >= 0) {
+                tasks.push(runWorkerTask('ANALYZE_JS', { code: f.content, filename: f.path }));
+              } else if (ext === 'py') {
+                tasks.push(runWorkerTask('ANALYZE_PYTHON', { code: f.content, filename: f.path }));
+              }
+              
+              if (['js','ts','py','java','go','rb','php','yaml','yml','env','sh'].indexOf(ext) >= 0) {
+                tasks.push(runWorkerTask('ANALYZE_SECRETS', { code: f.content, filename: f.path }));
+              }
+              
+              if (tasks.length > 0) {
+                try {
+                  var results = await Promise.all(tasks);
+                  results.forEach(function(res) { 
+                    if (res && res.length) {
+                      console.log('[Security] Found ' + res.length + ' issues in ' + f.name);
+                      securityIssues.push.apply(securityIssues, res); 
+                    }
+                  });
+                } catch (e) { console.warn('[Security] Worker error for ' + f.name, e); }
+              }
+            }
+            
+            // Dependency Scanning (OSV.dev)
+            console.log('[Security] Starting dependency scan...');
+            try {
+              var depResults = await scanDependencies(fileMap);
+              console.log('[Security] Dependency scan finished. Found ' + (depResults.findings ? depResults.findings.length : 0) + ' vulns');
+              if (depResults.findings) securityIssues.push.apply(securityIssues, depResults.findings);
+            } catch (e) { console.warn('[Security] SCA Error:', e); }
+            console.log('[Security] Total issues found: ' + securityIssues.length);
+            // ── END ADVANCED SECURITY ─────────────────────────────────────────────
 
             // Phase 4: Duplicate detection and complexity (most expensive)
             setProgress('Analyzing code quality (4/5)...');
@@ -4490,24 +4658,43 @@ function App(){
                             );})
                         ),
                         rightTab==='security'&&React.createElement(React.Fragment,null,
-                            React.createElement('div',{style:{fontSize:12,fontWeight:600,marginBottom:12}},'🔐 Security Analysis'),
-                            data.securityIssues.length===0?React.createElement('div',{style:{textAlign:'center',padding:20}},React.createElement('div',{style:{fontSize:32,marginBottom:8}},'✅'),React.createElement('div',{style:{color:'var(--green)',fontWeight:600}},'No security issues found!'),React.createElement('div',{style:{fontSize:10,color:'var(--t3)',marginTop:8}},'Your code passed all security checks')):
-                            React.createElement(React.Fragment,null,
-                                React.createElement('div',{style:{display:'flex',gap:8,marginBottom:12}},
-                                    React.createElement('div',{className:'badge badge-danger'},data.securityIssues.filter(function(i){return i.severity==='high';}).length,' High'),
-                                    React.createElement('div',{className:'badge badge-warning'},data.securityIssues.filter(function(i){return i.severity==='medium';}).length,' Medium'),
-                                    React.createElement('div',{className:'badge badge-info'},data.securityIssues.filter(function(i){return i.severity==='low';}).length,' Low')
-                                ),
-                                data.securityIssues.map(function(issue,i){return React.createElement('div',{key:i,className:'security-item '+issue.severity,style:{cursor:'pointer'},onClick:function(){setDrillDown({type:'security',data:issue});}},
-                                    React.createElement('div',{className:'security-header'},
-                                        React.createElement('span',null,issue.severity==='high'?'🔴':issue.severity==='medium'?'🟡':'🔵'),
-                                        React.createElement('span',{className:'security-title'},issue.title)
-                                    ),
-                                    React.createElement('div',{className:'security-desc'},issue.desc),
-                                    React.createElement('div',{style:{fontSize:9,color:'var(--acc)',marginTop:6}},'Click for details →'),
-                                    issue.code&&React.createElement('div',{className:'security-code'},issue.code)
-                                );})
-                            )
+                            React.createElement('div',{style:{fontSize:12,fontWeight:600,marginBottom:12,display:'flex',justifyContent:'space-between'}},
+                                React.createElement('span',null,'🛡️ Security Hub'),
+                                React.createElement('span',{style:{fontSize:10,color:'var(--t3)'}},(data.securityIssues||[]).length,' Total')
+                            ),
+                            (data.securityIssues||[]).length===0?React.createElement('div',{style:{textAlign:'center',padding:40}},[
+                                React.createElement('div',{style:{fontSize:48,marginBottom:16}},'🛡️'),
+                                React.createElement('div',{style:{color:'var(--acc)',fontWeight:700,fontSize:14}},'No vulnerabilities found!'),
+                                React.createElement('div',{style:{fontSize:10,color:'var(--t3)',marginTop:8}},'Your repository passed all SAST and SCA checks.')
+                            ]):
+                            React.createElement('div',null,['dependency', 'code', 'secret'].map(function(cat){
+                                var catFindings = (data.securityIssues||[]).filter(function(f){ return f.category === cat; });
+                                if (catFindings.length === 0) return null;
+                                return React.createElement('div', { key: cat, style: { marginBottom: 20 } }, [
+                                    React.createElement('div', { style: { fontSize: 9, fontWeight: 700, textTransform: 'uppercase', color: 'var(--t3)', marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 } }, [
+                                        cat === 'code' ? '🔍 Code Quality' : cat === 'secret' ? '🔑 Exposed Secrets' : '📦 Vulnerable Deps',
+                                        React.createElement('span', { className: 'badge badge-default' }, catFindings.length)
+                                    ]),
+                                    catFindings.map(function(f, i){
+                                        return React.createElement('div', {
+                                            key: i,
+                                            className: 'security-item ' + f.severity,
+                                            style: { background: 'var(--bg2)', borderLeft: '3px solid ' + (f.severity==='critical'||f.severity==='high'?'var(--red)':'var(--orange)'), marginBottom: 8, padding: 12, borderRadius: 8, cursor: 'pointer' },
+                                            onClick: function(){ setDrillDown({ type: 'security', data: f }); }
+                                        }, [
+                                            React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', marginBottom: 4 } }, [
+                                                React.createElement('span', { style: { fontSize: 11, fontWeight: 600, color: 'var(--t0)' } }, f.title),
+                                                React.createElement('span', { className: 'badge badge-' + (f.severity === 'critical' ? 'danger' : f.severity === 'high' ? 'danger' : 'warning'), style: { fontSize: 8 } }, f.severity.toUpperCase())
+                                            ]),
+                                            React.createElement('div', { style: { fontSize: 10, color: 'var(--t2)', marginBottom: 6, lineHeight: 1.4 } }, f.description),
+                                            React.createElement('div', { style: { fontSize: 9, color: 'var(--t3)', fontFamily: 'JetBrains Mono' } }, f.filename + (f.line ? ':' + f.line : '')),
+                                            f.snippet && React.createElement('pre', { 
+                                                style: { fontSize: 9, background: 'var(--bg0)', padding: 8, borderRadius: 4, marginTop: 8, overflow: 'auto', border: '1px solid var(--border)' }
+                                            }, React.createElement('code', { className: 'language-javascript' }, f.snippet))
+                                        ]);
+                                    })
+                                ]);
+                            }))
                         ),
                         rightTab==='suggestions'&&React.createElement(React.Fragment,null,
                             React.createElement('div',{style:{fontSize:12,fontWeight:600,marginBottom:12}},'💡 Actionable Suggestions'),
@@ -4977,6 +5164,95 @@ function App(){
         ),
         error&&React.createElement('div',{style:{position:'fixed',bottom:20,right:20,background:'var(--red)',color:'white',padding:'12px 20px',borderRadius:8,zIndex:1000,maxWidth:350},'role':'alert'},[error,React.createElement('button',{'aria-label':'Dismiss error','onClick':function(){setError(null);},style:{marginLeft:12,background:'none',border:'none',color:'white',cursor:'pointer',fontSize:16}},'×')])
     );
+}
+
+
+// ── DEPENDENCY SCANNING (PHASE 6) ──────────────────────────────────────────
+var MANIFEST_PARSERS = {
+  'package.json': function(c) {
+    try {
+      var pkg = JSON.parse(c);
+      var deps = Object.assign({}, pkg.dependencies, pkg.devDependencies);
+      return Object.entries(deps).map(function(entry) { return { name: entry[0], version: entry[1].replace(/^[\^~>=<*]/, '').split(' ')[0], ecosystem: 'npm' }; });
+    } catch (e) { return []; }
+  },
+  'requirements.txt': function(c) {
+    return c.split('\n').map(function(l) {
+      var m = l.trim().match(/^([A-Za-z0-9_.\-\[\]]+?)\s*(?:==|>=|~=|<=|!=)\s*([\d.]+)/);
+      return m ? { name: m[1], version: m[2], ecosystem: 'PyPI' } : null;
+    }).filter(function(x){ return !!x; });
+  }
+};
+
+async function scanDependencies(fileMap) {
+  console.log('[SCA] scanDependencies called');
+  var manifests = [];
+  var paths = Object.keys(fileMap);
+  for (var i = 0; i < paths.length; i++) {
+    var path = paths[i];
+    var content = fileMap[path];
+    var base = path.split('/').pop();
+    if (MANIFEST_PARSERS[base]) manifests.push({ path: path, base: base, content: content });
+  }
+  console.log('[SCA] Found ' + manifests.length + ' manifest files');
+  if (manifests.length === 0) return { findings: [], scanned: 0 };
+  var allDeps = [];
+  manifests.forEach(function(m) {
+    var ds = MANIFEST_PARSERS[m.base](m.content);
+    ds.forEach(function(d) { d._source = m.path; });
+    allDeps = allDeps.concat(ds);
+  });
+  console.log('[SCA] Total dependencies to check: ' + allDeps.length);
+  if (allDeps.length === 0) return { findings: [], scanned: 0 };
+  
+  console.log('[SCA] Prompting for OSV consent...');
+  var consent = await showOSVConsentModal(allDeps.length);
+  if (!consent) {
+    console.log('[SCA] Consent denied');
+    return { findings: [], scanned: 0, cancelled: true };
+  }
+  console.log('[SCA] Consent granted, fetching OSV data...');
+  var findings = [];
+  try {
+    var res = await fetch('https://api.osv.dev/v1/querybatch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ queries: allDeps.map(function(d){ return { version: d.version, package: { name: d.name, ecosystem: d.ecosystem } }; }) })
+    });
+    console.log('[SCA] OSV response status: ' + res.status);
+    if (res.ok) {
+      var data = await res.json();
+      (data.results || []).forEach(function(r, i) {
+        if (!r.vulns) return;
+        r.vulns.forEach(function(v) {
+          findings.push({
+            id: 'dep:' + allDeps[i].name + ':' + v.id, category: 'dependency', severity: 'high', rule: 'sca/vuln',
+            title: allDeps[i].name + '@' + allDeps[i].version + ' - ' + v.id, description: v.summary || 'Known vulnerability.',
+            filename: allDeps[i]._source, line: null, snippet: '"' + allDeps[i].name + '": "' + allDeps[i].version + '"', fix: 'Update to fixed version.'
+          });
+        });
+      });
+    }
+  } catch (e) { console.error('[SCA] Fetch Error:', e); }
+  return { findings: findings, scanned: allDeps.length };
+}
+
+async function showOSVConsentModal(count) {
+  return new Promise(function(resolve) {
+    var div = document.createElement('div');
+    div.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;z-index:9999;';
+    div.innerHTML = '<div style="background:#1a1b26;padding:24px;border-radius:12px;max-width:400px;color:#a9b1d6;font-family:sans-serif;border:1px solid #414868;">' +
+      '<h3 style="color:#f7768e;margin-top:0;">Dependency Scan</h3>' +
+      '<p>Send names and versions of <b>' + count + '</b> libraries to <b>osv.dev (Google)</b> to check for vulnerabilities?</p>' +
+      '<div style="display:flex;justify-content:flex-end;gap:12px;margin-top:20px;">' +
+        '<button id="osv-no" style="background:#444b6a;color:white;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;">Cancel</button>' +
+        '<button id="osv-yes" style="background:#7aa2f7;color:#1a1b26;border:none;padding:8px 16px;border-radius:6px;font-weight:bold;cursor:pointer;">Confirm</button>' +
+      '</div>' +
+    '</div>';
+    document.body.appendChild(div);
+    div.querySelector('#osv-yes').onclick = function() { document.body.removeChild(div); resolve(true); };
+    div.querySelector('#osv-no').onclick = function() { document.body.removeChild(div); resolve(false); };
+  });
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(ErrorBoundary,null,React.createElement(App)));
